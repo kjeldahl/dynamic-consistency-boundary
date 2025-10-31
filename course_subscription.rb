@@ -152,6 +152,8 @@ class CourseSubscription
       raise Error, "Student already subscribed to 5 courses"
     end
 
+    append_concurrent_event
+
     store.append(
       StudentSubscribedToCourse.new(
         data: {
@@ -209,6 +211,18 @@ Test
     StudentSubscribedToCourse.new(data: { student_id: "s2", course_id: "c1" }),
     StudentSubscribedToCourse.new(data: { student_id: "s3", course_id: "c1" })
   )
+  .when(SubscribeStudentToCourse.new(student_id: "s4", course_id: "c1"))
+  .expect_error("Course c1 is already fully booked")
+  .run(CourseSubscription.new)
+
+Test
+  .new("Subscribe student to almost fully booked course")
+  .given(
+    CourseDefined.new(data: { course_id: "c1", capacity: 3 }),
+    StudentSubscribedToCourse.new(data: { student_id: "s1", course_id: "c1" }),
+    StudentSubscribedToCourse.new(data: { student_id: "s2", course_id: "c1" })
+  )
+  .given_concurrent_event(StudentSubscribedToCourse.new(data: { student_id: "s3", course_id: "c1" }))
   .when(SubscribeStudentToCourse.new(student_id: "s4", course_id: "c1"))
   .expect_error("Course c1 is already fully booked")
   .run(CourseSubscription.new)

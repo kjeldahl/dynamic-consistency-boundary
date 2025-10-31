@@ -5,6 +5,11 @@ module Api
     @store = event_store
   end
   attr_reader :store
+  attr_accessor :concurrent_event
+
+  def append_concurrent_event
+    store.append(concurrent_event) if concurrent_event
+  end
 
   def call(command)
     method_name =

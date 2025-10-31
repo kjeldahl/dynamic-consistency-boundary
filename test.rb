@@ -23,10 +23,16 @@ class Test
     self
   end
 
-  attr_reader :description, :events, :command, :expected_event, :expected_error
+  def given_concurrent_event(event)
+    @concurrent_event = event
+    self
+  end
+
+  attr_reader :description, :events, :command, :expected_event, :expected_error, :concurrent_event
 
   def run(api)
     api.store.append(events) unless events&.empty?
+    api.concurrent_event = concurrent_event if concurrent_event
     api.call(command)
     if expected_error
       fail("Expected error not raised")
