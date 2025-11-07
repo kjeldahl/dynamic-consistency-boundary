@@ -80,7 +80,7 @@ class UniqueUsername
   include Api
 
   def register_account(username:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         is_username_claimed: is_username_claimed_projection(username)
       )
@@ -91,13 +91,12 @@ class UniqueUsername
 
     store.append(
       AccountRegistered.new(data: { username: username }),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 
   def register_account_with_retention_period(username:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         is_username_claimed:
           is_username_claimed_with_retention_period_projection(username)
@@ -109,8 +108,7 @@ class UniqueUsername
 
     store.append(
       AccountRegistered.new(data: { username: username }),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end

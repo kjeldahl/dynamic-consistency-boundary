@@ -85,7 +85,7 @@ class DynamicProductPrice
   include Api
 
   def order_product(product_id:, displayed_price:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(product_price: product_price_projection(product_id))
 
     if (
@@ -102,13 +102,12 @@ class DynamicProductPrice
           price: displayed_price
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 
   def order_multiple_products(items:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         **items
           .map do |item|
@@ -137,8 +136,7 @@ class DynamicProductPrice
             end
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end

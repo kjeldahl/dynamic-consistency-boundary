@@ -118,10 +118,17 @@ class DcbCourseRepository
 
   def save(aggregate)
     stream_name = "course:#{aggregate.course_id}"
+
+    # Build stream_conditions for optimistic locking
+    stream_conditions = {}
+    if aggregate.version != -1
+      # Aggregate has a version, use it for optimistic locking
+      stream_conditions[stream_name] = aggregate.version
+    end
+
     event_store.append(
       aggregate.unpublished_events.to_a,
-      query(stream_name),
-      aggregate.version == -1 ? nil : aggregate.version
+      stream_conditions
     )
     aggregate.version = aggregate.unpublished_events.to_a.last.event_id
   end

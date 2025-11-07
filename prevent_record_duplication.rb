@@ -42,7 +42,7 @@ class PreventRecordDuplication
   include Api
 
   def place_order(order_id:, idempotency_token:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         idempotency_token_was_used:
           idempotency_token_was_used_projection(idempotency_token)
@@ -56,8 +56,7 @@ class PreventRecordDuplication
           idempotency_token: idempotency_token
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end

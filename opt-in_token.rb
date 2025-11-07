@@ -21,14 +21,14 @@ end
 class SignUpInitiated < RubyEventStore::Event
   def self.tags =
     ->(event) do
-      ["email:#{event.data[:email_address]}", "opt:#{event.data[:otp]}"]
+      ["email:#{event.data[:email_address]}", "otp:#{event.data[:otp]}"]
     end
 end
 
 class SignUpConfirmed < RubyEventStore::Event
   def self.tags =
     ->(event) do
-      ["email:#{event.data[:email_address]}", "opt:#{event.data[:otp]}"]
+      ["email:#{event.data[:email_address]}", "otp:#{event.data[:otp]}"]
     end
 end
 
@@ -44,15 +44,26 @@ def pending_sign_up_projection(email_address, otp)
     .when(
       SignUpInitiated,
       ->(state, event) do
-        state[:result] = OpenStruct.new(
-          event.data.merge(
-            otp_used: false,
-            otp_expired: event.timestamp <= minutes_ago(60)
+        # Only set result if BOTH email and OTP match
+        if event.data[:email_address] == email_address && event.data[:otp] == otp
+          state[:result] = OpenStruct.new(
+            event.data.merge(
+              otp_used: false,
+              otp_expired: event.timestamp <= minutes_ago(60)
+            )
           )
-        )
+        end
       end
     )
-    .when(SignUpConfirmed, ->(state, event) { state[:result].otp_used = true })
+    .when(
+      SignUpConfirmed,
+      ->(state, event) do
+        # Only mark as used if BOTH email and OTP match
+        if state[:result] && event.data[:email_address] == email_address && event.data[:otp] == otp
+          state[:result].otp_used = true
+        end
+      end
+    )
 end
 
 # command handlers:
@@ -61,7 +72,7 @@ class OptInToken
   include Api
 
   def confirm_sign_up(email_address:, otp:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         pending_sign_up: pending_sign_up_projection(email_address, otp)
       )
@@ -79,8 +90,7 @@ class OptInToken
           name: state.pending_sign_up.name
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end
