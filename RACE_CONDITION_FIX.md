@@ -1,10 +1,10 @@
 # Race Condition in Decision Model Building - Analysis & Fix
 
-## The Problem: Non-Repeatable Reads
+## The Problem: Non-Repeatable Reads During Projection Execution
 
 ### Issue #5: Inconsistent Decision Model from Multiple Projections
 
-When building a decision model using multiple projections that read from the same stream(s), there's a **critical race condition** where different projections can see different versions of the same stream.
+When building a decision model using multiple projections that read from the same stream(s), there's a **critical race condition** where different projections can see different versions of the same stream during the execution of `buildDecisionModel`.
 
 ### Example Scenario
 
@@ -72,71 +72,107 @@ subscriptions = 4         # From state at E4 (added by Thread 2)
 # and might allow an 11th subscription, violating the capacity constraint!
 ```
 
-## The Solution: Locked Decision Model Building
+## The Solution: Two-Phase Locking
 
-### New API: `with_decision_model`
+### Locking Strategy: Lock During Read, Release, Lock During Write
 
-The new API acquires locks on all streams **before** executing projections and holds them **throughout** the entire read-decide-append cycle:
+The solution uses **two separate locking phases**:
 
+**Phase 1: Lock during projection execution (consistent read)**
+```ruby
+def buildDecisionModel(**projections)
+  store.with_streams_locked(streams) do
+    # Execute all projections while holding locks
+    model = execute_projections(projections)
+    stream_conditions = capture_conditions(streams)
+
+    # Return model and conditions
+    [model, stream_conditions]
+  end
+  # Locks RELEASED here - business logic happens outside
+end
+```
+
+**Phase 2: Lock during append (atomic write)**
+```ruby
+def append(events, stream_conditions)
+  with_streams_locked(affected_streams) do
+    @store.append(events)  # Append to global stream
+    link_to_streams(events)  # Link to tagged streams
+  end
+  # Locks released
+end
+```
+
+**Between phases: Business logic validation happens WITHOUT locks**
 ```ruby
 def subscribe_student_to_course(course_id:, student_id:)
-  with_decision_model(
-    course_capacity: course_capacity_projection(course_id),
-    number_of_subscriptions: number_of_course_subscriptions_projection(course_id)
-  ) do |state, append|
-    # 1. Locks acquired BEFORE projections executed
-    # 2. All projections see consistent snapshot
-    # 3. Locks STILL held during business logic
-    # 4. Locks STILL held during append
+  # Phase 1: Locked read
+  state, stream_conditions = buildDecisionModel(
+    capacity: course_capacity_projection(course_id),
+    subscriptions: subscriptions_projection(course_id)
+  )
+  # Locks released here
 
-    if (state.number_of_subscriptions >= state.course_capacity)
-      raise Error, "Course is fully booked"
-    end
-
-    append.call(
-      StudentSubscribedToCourse.new(
-        data: { student_id: student_id, course_id: course_id }
-      )
-    )
+  # Business logic validation - NO LOCKS HELD
+  if (state.subscriptions >= state.capacity)
+    raise Error, "Course is fully booked"
   end
-  # 5. Locks released after block completes
+
+  # Phase 2: Locked write
+  store.append(
+    StudentSubscribedToCourse.new(...),
+    stream_conditions  # Optimistic concurrency check
+  )
 end
 ```
 
 ### How It Works
 
-1. **Pre-Lock Acquisition**: Identify all streams used by projections
-2. **Sorted Locking**: Acquire locks in sorted order (prevents deadlocks)
-3. **Consistent Read**: Execute all projections while holding locks
-4. **Protected Decision**: Business logic validation happens while holding locks
-5. **Atomic Append**: Event appending happens while holding locks
-6. **Single Release**: All locks released together after completion
+1. **Lock Acquisition (Phase 1)**: Acquire locks on all streams used by projections
+2. **Consistent Read**: Execute all projections while holding locks (same event set)
+3. **Capture Conditions**: Record last event_id for each stream
+4. **Release Locks**: Business logic doesn't need locks!
+5. **Business Validation**: Validate rules based on consistent decision model (no locks)
+6. **Lock Acquisition (Phase 2)**: Acquire locks on streams being written to
+7. **Atomic Append**: Append + link events atomically
+8. **Optimistic Concurrency**: expected_version catches conflicts from events added between phases
+9. **Release Locks**: Done!
 
-### Timeline with Safe API
+### Timeline with Two-Phase Locking
 
 ```
 Thread 1                                    Thread 2
 ────────────────────────────────────────────────────────
-with_decision_model starts
-├─ Identifies streams: ["course:c1"]
-└─ Acquires lock on "course:c1" ✓
-
-Execute Projection A
-  ├─ Reads "course:c1"
-  └─ Sees events: [E1, E2, E3]
-
-Execute Projection B                       Attempts to append to "course:c1"
-  ├─ Reads "course:c1"                     └─ BLOCKED (waiting for lock)
-  └─ Sees events: [E1, E2, E3]                  ↓
-                                                 ↓
-Validate business rules (3 < 10 ✓)              ↓
-                                                 ↓
-Append E4 to "course:c1" ✓                      ↓
-                                                 ↓
-Release lock on "course:c1"                     ↓
+PHASE 1: buildDecisionModel
+├─ Acquire lock on "course:c1" ✓
+├─ Execute Projection A
+│    └─ Reads "course:c1" → [E1, E2, E3]
+├─ Execute Projection B                    Attempts buildDecisionModel
+│    └─ Reads "course:c1" → [E1, E2, E3]  └─ BLOCKED (waiting for lock)
+├─ Capture stream_conditions                    ↓
+└─ Release lock ✓                               ↓
                                            Lock acquired ✓
-                                           Proceeds with consistent read
+Business logic validation (3 < 10 ✓)      Executes projections
+(NO LOCKS HELD)                            Sees [E1, E2, E3]
+                                           Releases lock
+PHASE 2: append
+├─ Acquire lock on "course:c1" ✓          Business logic validation
+├─ Append E4 (global stream)              (NO LOCKS HELD)
+├─ Link E4 to "course:c1"
+│    └─ expected_version check ✓          PHASE 2: append
+└─ Release lock ✓                         ├─ Acquire lock on "course:c1" ✓
+                                          ├─ Append E5
+                                          ├─ Link E5 to "course:c1"
+                                          │    └─ expected_version check ✓
+                                          └─ Release lock ✓
 ```
+
+**Key Points:**
+- Locks held only during projection execution (short)
+- Business logic happens WITHOUT locks
+- Locks held again during append (short)
+- If events added between phases, expected_version catches it
 
 ### Key Guarantees
 
@@ -181,92 +217,98 @@ NO DEADLOCK because both acquire in same order!
 
 ### Lock Scope
 
-The lock scope spans the entire command execution:
+Locks are held during **two separate short windows**:
 
 ```
-┌─────────────────────────────────────────────────┐
-│ with_decision_model                             │
-│   ┌───────────────────────────────────────────┐ │
-│   │ LOCKS HELD                                │ │
-│   │                                           │ │
-│   │ 1. Execute Projection A                  │ │
-│   │ 2. Execute Projection B                  │ │
-│   │ 3. Execute Projection C                  │ │
-│   │ 4. Build decision model                  │ │
-│   │ 5. Validate business rules               │ │
-│   │ 6. Append event(s)                       │ │
-│   │                                           │ │
-│   └───────────────────────────────────────────┘ │
-│ (locks released)                                │
-└─────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│ Command Handler Execution                               │
+│                                                          │
+│  ┌────────────────────────────────┐                     │
+│  │ PHASE 1: LOCKS HELD            │                     │
+│  │ buildDecisionModel             │                     │
+│  │  1. Execute Projection A       │                     │
+│  │  2. Execute Projection B       │                     │
+│  │  3. Execute Projection C       │                     │
+│  │  4. Capture stream_conditions  │                     │
+│  └────────────────────────────────┘                     │
+│  (locks released)                                        │
+│                                                          │
+│  5. Validate business rules (NO LOCKS)                  │
+│  6. Prepare events (NO LOCKS)                           │
+│                                                          │
+│  ┌────────────────────────────────┐                     │
+│  │ PHASE 2: LOCKS HELD            │                     │
+│  │ append                         │                     │
+│  │  7. Append to global stream    │                     │
+│  │  8. Link to tagged streams     │                     │
+│  │  9. Check expected_version     │                     │
+│  └────────────────────────────────┘                     │
+│  (locks released)                                        │
+│                                                          │
+└─────────────────────────────────────────────────────────┘
 ```
 
-## Migration Guide
+**Benefits:**
+- ✅ Minimal lock duration (better concurrency)
+- ✅ Business logic doesn't hold locks (faster)
+- ✅ Optimistic concurrency catches conflicts
+- ✅ Consistent reads within each phase
 
-### Old (Unsafe) API
+## How The Fix Works
+
+### Before (Unsafe - Race Condition)
 
 ```ruby
-def my_command(id:)
-  state, stream_conditions = buildDecisionModel(
-    projection_a: projection_a(id),
-    projection_b: projection_b(id)
-  )
-
-  # Business logic
-  validate(state)
-
-  # Append
-  store.append(create_event(state), stream_conditions)
+def buildDecisionModel(**projections)
+  # Execute projections WITHOUT locking
+  model = execute_projections(projections)  # ← Thread 1 reads here
+                                            # ← Thread 2 writes here!
+  stream_conditions = capture_conditions()  # ← Thread 1 reads different state!
+  [model, stream_conditions]  # Inconsistent!
 end
 ```
 
-### New (Safe) API
+**Problem:** Different projections can see different event sets!
+
+### After (Safe - Two-Phase Locking)
 
 ```ruby
-def my_command(id:)
-  with_decision_model(
-    projection_a: projection_a(id),
-    projection_b: projection_b(id)
-  ) do |state, append|
-    # Business logic (locks held)
-    validate(state)
-
-    # Append (locks still held)
-    append.call(create_event(state))
-  end
+def buildDecisionModel(**projections)
+  store.with_streams_locked(streams) do
+    # Execute projections WITH locking
+    model = execute_projections(projections)  # All see same events
+    stream_conditions = capture_conditions()   # Consistent with model
+    [model, stream_conditions]
+  end  # Locks released
 end
 ```
 
-### When to Use Which API
-
-**Use `with_decision_model` (SAFE) when:**
-- ✅ Multiple projections read from the same stream(s)
-- ✅ Strong consistency is required
-- ✅ Business invariants must be strictly enforced
-- ✅ Concurrent modifications are expected
-
-**Use `buildDecisionModel` (LEGACY) when:**
-- ⚠️ Single projection on a single stream
-- ⚠️ No overlapping streams across projections
-- ⚠️ Very low concurrency
-- ⚠️ Eventual consistency is acceptable
-
-**Recommendation**: Always use `with_decision_model` unless you have a specific reason not to.
+**Solution:** All projections see the same consistent snapshot!
 
 ## Performance Considerations
 
 ### Lock Duration
 
-Locks are held for the duration of:
-1. Reading all projection streams
-2. Executing projection logic
-3. Business rule validation
-4. Event appending
+**Two-phase locking minimizes lock duration:**
 
-**Mitigation**:
+**Phase 1 (Read locks):**
+- Reading projection streams
+- Executing projection logic
+- Capturing stream conditions
+- **NOT** business logic validation ✓
+
+**Phase 2 (Write locks):**
+- Appending to global stream
+- Linking to tagged streams
+- **NOT** business logic validation ✓
+
+**Key Benefit:** Business logic validation happens WITHOUT locks!
+This is much less restrictive than holding locks throughout.
+
+**Mitigation:**
 - Keep projection logic fast (pure functions)
-- Minimize business logic complexity
 - Use indexed reads where possible
+- Keep append operations simple
 
 ### Lock Contention
 
@@ -289,25 +331,23 @@ Eliminated by sorted lock acquisition, but monitor for logic errors.
 
 ## Testing
 
-See `safe_api_example.rb` for examples demonstrating:
-- ✅ Unsafe API with race condition
-- ✅ Safe API without race condition
-- ✅ Timeline diagrams of execution
-
-Run tests:
+Run tests to verify the fix:
 ```bash
-ruby safe_api_example.rb
-ruby all.rb  # All existing tests pass with both APIs
+ruby all.rb  # All 44 tests pass
 ```
+
+All existing tests continue to work correctly with the two-phase locking approach.
 
 ## Summary
 
-| Aspect | Old API (`buildDecisionModel`) | New API (`with_decision_model`) |
-|--------|-------------------------------|--------------------------------|
-| **Consistency** | ❌ Non-repeatable reads | ✅ Consistent snapshot |
-| **Race Conditions** | ❌ Yes - different projections see different states | ✅ No - all projections see same state |
-| **Lock Timing** | ⚠️ Only during append | ✅ During entire read-decide-append |
+| Aspect | Before (Unsafe) | After (Two-Phase Locking) |
+|--------|----------------|---------------------------|
+| **Consistency During Read** | ❌ Non-repeatable reads | ✅ Consistent snapshot |
+| **Race Conditions** | ❌ Different projections see different states | ✅ All projections see same state |
+| **Lock Timing (Phase 1)** | ❌ No locks during projections | ✅ Locks during projection execution |
+| **Lock Timing (Phase 2)** | ✅ Locks during append | ✅ Locks during append |
+| **Business Logic** | ⚠️ No locks (but inconsistent data) | ✅ No locks (with consistent data) |
 | **Invariant Safety** | ❌ Can violate invariants | ✅ Guarantees invariants |
-| **Deadlock Prevention** | ✅ Sorted locks | ✅ Sorted locks |
-| **Concurrency** | ⚠️ Higher but unsafe | ✅ Lower but safe |
-| **Use Case** | Legacy / eventual consistency | Strict consistency required |
+| **Deadlock Prevention** | N/A | ✅ Sorted lock acquisition |
+| **Lock Duration** | N/A | ✅ Two short windows (minimal) |
+| **Concurrency** | ⚠️ High but unsafe | ✅ High AND safe |

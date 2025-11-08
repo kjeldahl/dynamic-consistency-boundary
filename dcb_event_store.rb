@@ -13,25 +13,20 @@ class DcbEventStore
   # Append events to the event store with optimistic concurrency control
   # @param event_or_events [Event, Array<Event>] Event(s) to append
   # @param stream_conditions [Hash] Map of stream_name -> last_event_id for optimistic locking
-  # @param skip_locking [Boolean] Internal flag - if true, assumes locks are already held
   # @return [void]
   # @raise [RubyEventStore::WrongExpectedEventVersion] if concurrency conflict detected
-  def append(event_or_events, stream_conditions = {}, skip_locking: false)
+  def append(event_or_events, stream_conditions = {})
     events = Array(event_or_events)
 
-    if skip_locking
-      # Locks already held by caller (e.g., with_decision_model)
-      append_without_locking(events, stream_conditions)
-    else
-      # Acquire locks before appending
-      affected_streams = events.flat_map do |event|
-        Array(event.class.tags.call(event))
-      end.uniq.sort
+    # Determine all streams that will be affected by these events
+    affected_streams = events.flat_map do |event|
+      Array(event.class.tags.call(event))
+    end.uniq.sort
 
-      # Acquire locks for all affected streams in sorted order
-      acquire_locks_recursively(affected_streams, 0) do
-        append_without_locking(events, stream_conditions)
-      end
+    # Acquire locks for all affected streams in sorted order
+    # This ensures atomic append+link operations
+    acquire_locks_recursively(affected_streams, 0) do
+      append_without_locking(events, stream_conditions)
     end
   end
 
