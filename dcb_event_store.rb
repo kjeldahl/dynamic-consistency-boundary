@@ -13,56 +13,24 @@ class DcbEventStore
   # Append events to the event store with optimistic concurrency control
   # @param event_or_events [Event, Array<Event>] Event(s) to append
   # @param stream_conditions [Hash] Map of stream_name -> last_event_id for optimistic locking
+  # @param skip_locking [Boolean] Internal flag - if true, assumes locks are already held
   # @return [void]
   # @raise [RubyEventStore::WrongExpectedEventVersion] if concurrency conflict detected
-  def append(event_or_events, stream_conditions = {})
+  def append(event_or_events, stream_conditions = {}, skip_locking: false)
     events = Array(event_or_events)
 
-    # Determine all streams that will be affected by these events
-    affected_streams = events.flat_map do |event|
-      Array(event.class.tags.call(event))
-    end.uniq
+    if skip_locking
+      # Locks already held by caller (e.g., with_decision_model)
+      append_without_locking(events, stream_conditions)
+    else
+      # Acquire locks before appending
+      affected_streams = events.flat_map do |event|
+        Array(event.class.tags.call(event))
+      end.uniq.sort
 
-    # Sort streams to ensure consistent lock ordering and prevent deadlocks
-    # Lock each stream individually to ensure proper granularity
-    sorted_streams = affected_streams.sort
-
-    # Acquire locks for all affected streams in sorted order
-    # This fixes Issue #2 (race conditions) with proper lock granularity
-    acquire_locks_recursively(sorted_streams, 0) do
-      # Wrap append and link operations in a transaction for atomicity
-      # This fixes Issue #1 (non-atomic operations)
-      with_transaction do
-        # Append events to the global stream
-        @store.append(events)
-
-        # Track the expected version for each stream as we link multiple events
-        # This fixes Issue #3 (incorrect expected version calculation)
-        stream_versions = {}
-
-        events.each do |event|
-          Array(event.class.tags.call(event)).each do |stream_name|
-            # Calculate the expected version for this stream
-            if stream_versions.key?(stream_name)
-              # We've already linked to this stream, use the tracked version
-              expected_ver = stream_versions[stream_name]
-            else
-              # First link to this stream - use the condition from buildDecisionModel
-              expected_ver = calculate_expected_version(stream_conditions, stream_name)
-              stream_versions[stream_name] = expected_ver
-            end
-
-            # Link the event to the stream with proper version control
-            @store.link(
-              event.event_id,
-              stream_name: stream_name,
-              expected_version: expected_ver
-            )
-
-            # Update the tracked version for the next link to this stream
-            stream_versions[stream_name] = increment_version(expected_ver)
-          end
-        end
+      # Acquire locks for all affected streams in sorted order
+      acquire_locks_recursively(affected_streams, 0) do
+        append_without_locking(events, stream_conditions)
       end
     end
   end
@@ -71,7 +39,56 @@ class DcbEventStore
     @store.read
   end
 
+  # Execute a block while holding locks on specified streams
+  # This is used by with_decision_model to ensure consistent reads
+  # @param streams [Array<String>] Stream names to lock (should be pre-sorted)
+  # @yield Block to execute while holding locks
+  def with_streams_locked(streams, &block)
+    acquire_locks_recursively(streams, 0, &block)
+  end
+
   private
+
+  # Internal method to append events without acquiring locks
+  # Assumes locks are already held by the caller
+  # @param events [Array<Event>] Events to append
+  # @param stream_conditions [Hash] Map of stream_name -> last_event_id
+  def append_without_locking(events, stream_conditions)
+    # Wrap append and link operations in a transaction for atomicity
+    # This fixes Issue #1 (non-atomic operations)
+    with_transaction do
+      # Append events to the global stream
+      @store.append(events)
+
+      # Track the expected version for each stream as we link multiple events
+      # This fixes Issue #3 (incorrect expected version calculation)
+      stream_versions = {}
+
+      events.each do |event|
+        Array(event.class.tags.call(event)).each do |stream_name|
+          # Calculate the expected version for this stream
+          if stream_versions.key?(stream_name)
+            # We've already linked to this stream, use the tracked version
+            expected_ver = stream_versions[stream_name]
+          else
+            # First link to this stream - use the condition from buildDecisionModel
+            expected_ver = calculate_expected_version(stream_conditions, stream_name)
+            stream_versions[stream_name] = expected_ver
+          end
+
+          # Link the event to the stream with proper version control
+          @store.link(
+            event.event_id,
+            stream_name: stream_name,
+            expected_version: expected_ver
+          )
+
+          # Update the tracked version for the next link to this stream
+          stream_versions[stream_name] = increment_version(expected_ver)
+        end
+      end
+    end
+  end
 
   # Recursively acquire locks for all streams in sorted order
   # This ensures deadlock-free locking when multiple threads need overlapping streams
