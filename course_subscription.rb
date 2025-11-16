@@ -89,7 +89,7 @@ class CourseSubscription
   include Api
 
   def define_course(course_id:, capacity:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(course_exists: course_exists_projection(course_id))
 
     if (state.course_exists)
@@ -98,13 +98,12 @@ class CourseSubscription
 
     store.append(
       CourseDefined.new(data: { course_id: course_id, capacity: capacity }),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 
   def change_course_capacity(course_id:, new_capacity:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         course_exists: course_exists_projection(course_id),
         course_capacity: course_capacity_projection(course_id)
@@ -123,13 +122,12 @@ class CourseSubscription
           new_capacity: new_capacity
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 
   def subscribe_student_to_course(course_id:, student_id:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(
         course_exists: course_exists_projection(course_id),
         course_capacity: course_capacity_projection(course_id),
@@ -159,8 +157,7 @@ class CourseSubscription
           course_id: course_id
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end

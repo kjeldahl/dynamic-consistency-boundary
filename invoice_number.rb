@@ -37,7 +37,7 @@ class InvoiceNumber
   include Api
 
   def create_invoice(invoice_data:)
-    state, query, append_condition =
+    state, stream_conditions =
       buildDecisionModel(next_invoice_number: next_invoice_number_projection)
 
     store.append(
@@ -47,17 +47,22 @@ class InvoiceNumber
           invoice_data: invoice_data
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 
   def improved_create_invoice(invoice_data:)
+    # Read from the global stream to get all InvoiceCreated events
     query = store.read.of_type(InvoiceCreated)
     last_event = query.last
     next_invoice_number =
       last_event ? last_event.data.fetch(:invoice_number) + 1 : 1
-    append_condition = last_event&.event_id
+
+    # Build stream_conditions based on the global stream read
+    # Since this doesn't use projections with specific streams,
+    # we track the condition on the RubyEventStore::GLOBAL_STREAM
+    stream_conditions = {}
+    stream_conditions[RubyEventStore::GLOBAL_STREAM] = last_event.event_id if last_event
 
     store.append(
       InvoiceCreated.new(
@@ -66,8 +71,7 @@ class InvoiceNumber
           invoice_data: invoice_data
         }
       ),
-      query,
-      append_condition
+      stream_conditions
     )
   end
 end
